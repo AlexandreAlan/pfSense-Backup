@@ -159,7 +159,9 @@ Escreve 'var/log/system.log' @(1..4 | ForEach-Object { "$(Hoje (400 - $_)) fw ph
 Escreve 'var/log/auth.log' @("$(Hoje 300) fw php-fpm[2]: /index.php: Successful login for user 'admin' from: 172.16.80.2 (Local Database)")
 Escreve 'var/log/portalauth.log' @("$(Hoje 200) fw logportalauth[9]: Zone: visitantes - ACCEPT: 52998224725 Ana Souza, aa:bb:cc:00:00:01, 10.10.30.11")
 Escreve 'var/log/filter.log' @(1..6 | ForEach-Object { "$(Hoje (100 - $_)) fw filterlog[5]: 5,,,1000000103,igb0,match,block,in,4,0x0,,64,1,0,none,6,tcp,60,10.0.0.$_,8.8.8.8,5000,443,0,S,1,,64240,,mss" })
-Escreve 'var/log/pfblockerng/ip_block.log' @('Nov 20 10:00:01,a', 'Nov 20 10:00:02,b', 'Nov 20 10:00:03,c')
+# Data do dia do teste: com dia fixo, as linhas iam pro arquivo de outro dia e o teste so passava naquele dia
+$pfb = @(1..4 | ForEach-Object { "$(Hoje (50 - $_)),linha$_" })
+Escreve 'var/log/pfblockerng/ip_block.log' $pfb[0..2]
 Escreve 'var/log/suricata/suricata_igb033667/alerts.log' @("$((Get-Date).ToString('MM/dd/yyyy-HH:mm:ss')).1  [**] [1:1:1] ET teste [**] {TCP} 1.2.3.4:1 -> 172.16.10.5:80")
 Escreve 'var/log/suricata/suricata_igb0.2052418/alerts.log' @("$((Get-Date).ToString('MM/dd/yyyy-HH:mm:ss')).2  [**] [1:2:1] ET visitante [**] {TCP} 10.10.30.9:1 -> 5.6.7.8:80", "$((Get-Date).ToString('MM/dd/yyyy-HH:mm:ss')).3  [**] [1:3:1] ET visitante 2 [**] {TCP} 10.10.30.9:2 -> 5.6.7.8:80")
 Escreve 'var/squidGuard/log/block.log' @("$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss')) [1] Request(default/adult/-) http://x.com/ 172.16.10.9/- - GET REDIRECT")
@@ -249,7 +251,7 @@ Cenario 'log girou (arquivado em .bz2): termina o antigo e le o novo, sem perder
     '(1 do antigo + 2 do novo)'
 }
 Cenario 'arquivo reescrito no lugar (pfBlockerNG) nao duplica' {
-    Escreve 'var/log/pfblockerng/ip_block.log' @('Nov 20 10:00:02,b', 'Nov 20 10:00:03,c', 'Nov 20 10:00:04,d')
+    Escreve 'var/log/pfblockerng/ip_block.log' $pfb[1..3]
     Invoke-LogCollection | Out-Null
     if ((Linhas (ArqSsh 'pfblockerng/ip_block')) -ne 4) { throw "pfblockerng: $(Linhas (ArqSsh 'pfblockerng/ip_block')) (esperado 4)" }
     '(+1)'
