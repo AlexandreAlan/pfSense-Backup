@@ -373,6 +373,9 @@ function Get-LineDate([string]$Line, [datetime]$Fallback) {
     # Data de uma linha de log, em qualquer dos formatos usados pelo pfSense e pacotes.
     # O syslog nao tem ano: usa o ano atual (ou o anterior, se o mes ainda nao chegou).
     try {
+        # access.log do Squid (arquivo): segundos desde 1970. Vem antes dos outros, porque a URL da linha pode ter uma data dentro.
+        $m = [regex]::Match($Line, '^(\d{9,10})\.\d{3}\s')
+        if ($m.Success) { return (New-Object DateTime 1970, 1, 1, 0, 0, 0, ([DateTimeKind]::Utc)).AddSeconds([double]$m.Groups[1].Value).ToLocalTime() }
         $m = [regex]::Match($Line, '(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d):(\d\d)')
         if ($m.Success) { return (New-Object DateTime ([int]$m.Groups[1].Value), ([int]$m.Groups[2].Value), ([int]$m.Groups[3].Value), ([int]$m.Groups[4].Value), ([int]$m.Groups[5].Value), ([int]$m.Groups[6].Value)) }
         $m = [regex]::Match($Line, '(\d\d)/(\d\d)/(\d{4})-(\d\d):(\d\d):(\d\d)')   # Suricata MM/DD/AAAA
@@ -782,13 +785,14 @@ function Get-PosState([string]$Path) {
     if (-not (Test-Path $f)) { return $null }
     $p = ((Read-Text $f).Trim()) -split ' '
     if ($p.Count -lt 2) { return $null }
-    return [pscustomobject]@{ Sig = $p[0]; Off = [int64]$p[1] }
+    $prev = ''; if ($p.Count -ge 3) { $prev = $p[2] }
+    return [pscustomobject]@{ Sig = $p[0]; Off = [int64]$p[1]; Prev = $prev }
 }
 
-function Set-PosState([string]$Path, [string]$Sig, [int64]$Off) {
+function Set-PosState([string]$Path, [string]$Sig, [int64]$Off, [string]$Prev = '') {
     if ($CheckOnly) { return }
     if (-not (Test-Path $StateDir)) { New-Item -ItemType Directory -Force $StateDir | Out-Null }
-    [IO.File]::WriteAllText((Join-Path $StateDir ((Get-StateKey $Path) + '.pos')), "$Sig $Off", (New-Object Text.ASCIIEncoding))
+    [IO.File]::WriteAllText((Join-Path $StateDir ((Get-StateKey $Path) + '.pos')), "$Sig $Off $Prev".Trim(), (New-Object Text.ASCIIEncoding))
 }
 
 function Complete-Lines([string]$File, [string]$Dest) {
@@ -879,31 +883,50 @@ function Get-RotationOrder($Entry) {
     return ('2-' + $Entry.Path)
 }
 
+# Assinatura (cksum) de um arquivo de 0 bytes: igual para todos, entao nao identifica nenhum.
+$EmptySig = '4294967295'
+
+function Get-LastRotatedSig($Ordered) {
+    # Assinatura do arquivo girado mais novo que tem conteudo ('-' se nao ha nenhum).
+    foreach ($e in @($Ordered)) {
+        if ($null -eq $e -or $e.Size -eq 0) { continue }
+        $sig = $e.Sig
+        if ($sig -eq '-') { $sig = Get-SshSig $e.Path }
+        if ($sig -and $sig -ne $EmptySig) { return $sig }
+    }
+    return '-'
+}
+
 function Sync-SshLog([string]$Source, [string]$Category, [string]$Path, $ByPath, $Rotated, [bool]$KeepLines) {
     # Traz so o que e novo de um log, continuando do byte exato onde a coleta parou.
     # Se o log girou desde a ultima vez, acha o arquivo antigo pela 1a linha
     # (assinatura), termina de ler ele e depois le o atual do comeco.
+    # Log atual vazio (proxy parado, ou acabou de girar): guarda tambem a assinatura do
+    # ultimo girado (Prev), para saber depois ate onde os girados ja foram lidos.
     $cur = $ByPath[$Path]
     if (-not $cur) { return }
     $st = Get-PosState $Path
     $key = Get-StateKey $Path
+    $ord = @($Rotated | Sort-Object { Get-RotationOrder $_ })
     $chunks = New-Object System.Collections.ArrayList
     if (-not $st) {
         [void]$chunks.Add(@{ Path = $Path; From = [int64]0; Dedupe = $false })
     } elseif ($cur.Sig -eq $st.Sig -and $cur.Size -ge $st.Off) {
-        if ($cur.Size -eq $st.Off) { return }   # nada novo
+        if ($cur.Size -eq $st.Off) {   # nada novo
+            if ($cur.Size -eq 0 -and -not $st.Prev) { Set-PosState $Path $EmptySig 0 (Get-LastRotatedSig $ord) }
+            return
+        }
         [void]$chunks.Add(@{ Path = $Path; From = $st.Off; Dedupe = $false })
     } else {
-        $ord = @($Rotated | Sort-Object { Get-RotationOrder $_ })
         $found = -1
         for ($i = 0; $i -lt $ord.Count -and $i -lt 50; $i++) {
             $sig = $ord[$i].Sig
             if ($sig -eq '-') { $sig = Get-SshSig $ord[$i].Path }
-            if ($sig -eq $st.Sig) { $found = $i; break }
+            if ($sig -eq $st.Sig -or ($st.Prev -and $sig -eq $st.Prev)) { $found = $i; break }
         }
         if ($found -ge 0) {
-            [void]$chunks.Add(@{ Path = $ord[$found].Path; From = $st.Off; Dedupe = $false })
-            for ($j = $found - 1; $j -ge 0; $j--) { [void]$chunks.Add(@{ Path = $ord[$j].Path; From = [int64]0; Dedupe = $false }) }
+            if ($st.Sig -ne $EmptySig) { [void]$chunks.Add(@{ Path = $ord[$found].Path; From = $st.Off; Dedupe = $false }) }
+            for ($j = $found - 1; $j -ge 0; $j--) { if ($ord[$j].Size -gt 0) { [void]$chunks.Add(@{ Path = $ord[$j].Path; From = [int64]0; Dedupe = $false }) } }
             [void]$chunks.Add(@{ Path = $Path; From = [int64]0; Dedupe = $false })
         } else {
             # Reescrito no lugar (o pfBlockerNG faz isso) ou o antigo ja nao existe:
@@ -915,6 +938,7 @@ function Sync-SshLog([string]$Source, [string]$Category, [string]$Path, $ByPath,
     $newOff = [int64]0
     $kept = New-Object System.Collections.ArrayList
     foreach ($c in $chunks) {
+        if ($c.Path -eq $Path -and $cur.Size -eq 0) { continue }   # vazio na listagem: o que entrar agora fica para a proxima
         $r = Invoke-Ssh @('get', $c.Path, "$($c.From)")
         if ($r.Code -ne 0) { Add-Warning "$Source`: o pfSense recusou ler $($c.Path) ($($r.Err)) - rode o script de permissoes no pfSense."; return }
         $linhas = New-TmpName
@@ -930,7 +954,8 @@ function Sync-SshLog([string]$Source, [string]$Category, [string]$Path, $ByPath,
         }
         if ($c.Path -eq $Path) { $newOff = $c.From + $used }
     }
-    Set-PosState $Path $cur.Sig $newOff
+    $prev = ''; if ($cur.Size -eq 0) { $prev = Get-LastRotatedSig $ord }
+    Set-PosState $Path $cur.Sig $newOff $prev
     if ($KeepLines -and $kept.Count -gt 0) { Add-VisitorRecords ([string[]]$kept.ToArray()) }
 }
 
@@ -1031,16 +1056,18 @@ function Collect-Ssh {
     }
 }
 
+$script:EmptySources = New-Object System.Collections.ArrayList
 function Test-SshAccess {
     # Modo -CheckOnly com SSH: primeiro confere que a chave NAO executa outro comando,
-    # depois que ela lista os logs de cada fonte.
+    # depois que ela lista os logs de cada fonte. FALTA = nao lista (nao existe ou sem
+    # permissao); VAZIO = lista, mas com 0 bytes (servico sem uso): so aviso, nao e pendencia.
     $r = Invoke-Ssh @('id')
     if ((Read-Text $r.Out) -match 'uid=' -or $r.Code -eq 0) {
         Stop-Permanent "a chave SSH NAO esta travada: o pfSense executou um comando qualquer ('id'). Cole no pfSense exatamente a linha gerada pelo instalador (comeca com restrict,from=...,command=...)."
     }
     Write-Log '  OK      chave travada: comando fora da lista foi recusado'
     $list = Get-SshList
-    $faltam = @()
+    $faltam = @(); $script:EmptySources.Clear()
     $alvo = @{ 'sistema' = '^/var/log/system\.log$'; 'autenticacao' = '^/var/log/auth\.log$'; 'portal' = '^/var/log/portalauth\.log$'
                'openvpn' = '^/var/log/openvpn\.log$'; 'ipsec' = '^/var/log/ipsec\.log$'; 'dhcp' = '^/var/log/dhcpd\.log$'
                'dns' = '^/var/log/resolver\.log$'; 'gateways' = '^/var/log/gateways\.log$'; 'ppp' = '^/var/log/ppp\.log$'
@@ -1050,7 +1077,10 @@ function Test-SshAccess {
     foreach ($s in $sources) {
         if (-not $alvo.ContainsKey($s)) { continue }
         $n = @($list | Where-Object { $_.Path -match $alvo[$s] }).Count
-        if ($n -gt 0) { Write-Log "  OK      $s ($n arquivo(s))" }
+        # com conteudo no atual ou em algum girado (access.log, access.log.0, ...)
+        $cheios = @($list | Where-Object { $_.Size -gt 0 -and $_.Path -match ($alvo[$s] -replace '\$$', '(\.\d+(\.bz2)?)?$') }).Count
+        if ($n -gt 0 -and $cheios -gt 0) { Write-Log "  OK      $s ($n arquivo(s))" }
+        elseif ($n -gt 0) { Write-Log "  VAZIO   $s  -> leitura OK, mas o log esta com 0 bytes (servico sem uso, ou registro desligado no pacote). Nada a corrigir na permissao."; [void]$script:EmptySources.Add($s) }
         else { Write-Log "  FALTA   $s  -> nao encontrado ou sem permissao de leitura (rode o script de permissoes no pfSense; ou o pacote nao esta instalado)"; $faltam += $s }
     }
     return , $faltam
@@ -1203,6 +1233,7 @@ try {
     $pass = $null
 
     if ($CheckOnly) {
+        if ($script:EmptySources.Count -gt 0) { Write-Log ("AVISO: log ainda vazio em " + ($script:EmptySources -join ', ') + " - a coleta comeca sozinha quando houver registro.") }
         if (@($faltam).Count -gt 0) {
             Write-Log ("CHECK com pendencias: sem acesso a " + (@($faltam) -join ', ') + ". Inclua os privilegios no grupo de logs ou tire essas fontes do perfil.")
             exit 2

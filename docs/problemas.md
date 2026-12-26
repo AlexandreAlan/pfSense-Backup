@@ -46,6 +46,8 @@ A mensagem aparece no log (`C:\pfSense-Backup\logs\<Nome>\<Nome>.log`), em `stat
 | `o pfSense recusou a chave SSH do servidor` | Chave não colada no usuário, ou sem `Shell account access` | Ver [Logs › Modo SSH](logs.md#preparar-o-pfsense) |
 | `a chave SSH do pfSense NAO confere` | pfSense reinstalado ou outro equipamento no lugar | Conferir e rodar o instalador com `-TrustNewSshKey` |
 | `FALTA <fonte> -> nao encontrado ou sem permissao de leitura` | Script de permissões não rodou, ou o pacote não existe | Rodar `pfsense-backup-permissoes.sh` no pfSense e agendar |
+| `FALTA squid -> nao encontrado ou sem permissao de leitura`, com o script já agendado | Script de permissões anterior à 2.1.4: o usuário não conseguia passar pela pasta `/var/squid` | Baixar o script de novo no pfSense e rodar ([Logs › Squid](logs.md#squid-pasta-fechada-e-log-vazio)) |
+| `VAZIO <fonte> -> leitura OK, mas o log esta com 0 bytes` | O serviço não está em uso, ou o registro está desligado no pacote | Nada na permissão. A coleta começa sozinha quando houver registro. No Squid, conferir *Enable Access Logging* |
 | `o pfSense nao respondeu ao SSH` | SSH desligado, porta errada ou regra bloqueando | Conferir a porta (`-SshPort`) e a regra para o IP do servidor |
 | `lightsquid: usuario/senha do LightSquid recusados` | Senha do LightSquid mudou | `-UpdateLightSquidPassword` |
 | `outra coleta deste firewall ainda esta rodando` | A coleta anterior ainda não terminou | Normal de vez em quando; se for sempre, aumente `-LogEvery` |

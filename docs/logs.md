@@ -64,6 +64,15 @@ No modo SSH, o grupo `LOGS-PFSENSE` **não precisa de privilégio nenhum na WebG
 - Suricata **por interface**, com o nome da interface tirado do `config.xml` do último backup: `suricata\LAN\alertas`, `suricata\VISITANTES\bloqueios`.
 - As concessões de DHCP vêm do próprio `dhcpd.leases`.
 
+### Squid: pasta fechada e log vazio
+
+- **Permissão.** A pasta `/var/squid` é `squid:squid` e fechada para os outros usuários. Sem passar por ela, o usuário de backup não chega em `/var/squid/logs`, mesmo com a leitura liberada lá dentro. O script de permissões dá à pasta **só o "atravessar"** (`o+x`): ninguém passa a listar nem a gravar nela, e o dono e o grupo continuam `squid:squid`, porque o Squid depende disso.
+  O `o+x` vale para qualquer usuário local do pfSense, não só para o de backup: quem souber o caminho chega ao que já for aberto para todos lá dentro (por exemplo, as listas em `/var/squid/acl`).
+  Para desfazer: tire o script do Cron e rode `chmod o-x /var/squid`.
+- **Log vazio.** Com o proxy instalado e sem uso, o `access.log` existe com 0 bytes. A verificação mostra `VAZIO`, que é só um aviso: não reprova e não deixa pendência.
+- **Data.** No arquivo, o Squid grava a hora em segundos (`1766750000.123`). A coleta guarda a linha como veio e usa essa hora para escolher o arquivo do dia.
+- **LightSquid.** Não depende dessa permissão: os relatórios vêm pela página dele. Com o proxy sem uso, ele não tem dias para guardar.
+
 ## Modo WebGUI
 
 Tudo passa pelo **mesmo caminho do backup**: a WebGUI, por HTTPS, com o mesmo usuário, a mesma senha cifrada e o mesmo certificado fixado.
@@ -119,7 +128,7 @@ Ou sem perguntas:
 
 O instalador então:
 
-1. **confere cada fonte** com o usuário real e mostra `OK` ou `FALTA <privilégio>`;
+1. **confere cada fonte** com o usuário real e mostra `OK` ou `FALTA <privilégio>` (no modo SSH, também `VAZIO`: a leitura funciona, mas o log ainda não tem nada);
 2. **reprova** se o usuário tiver privilégio de administrador;
 3. cria a tarefa **`pfSense Logs - <Nome>`**, que roda como SYSTEM a cada 60 minutos;
 4. faz a **primeira coleta**.

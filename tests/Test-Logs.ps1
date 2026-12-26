@@ -41,6 +41,7 @@ $sources = @('sistema', 'portal', 'openvpn', 'ipsec', 'dhcp', 'firewall', 'pfblo
 Write-Host '8) Funcoes de apoio'
 Cenario 'Get-LineDate entende os formatos do pfSense e dos pacotes' {
     $ref = New-Object DateTime 2026, 11, 20, 12, 0, 0
+    $epoca = [DateTimeOffset]::FromUnixTimeSeconds(1700000000).LocalDateTime.ToString('yyyy-MM-dd HH:mm:ss')
     $casos = @(
         @('Nov 19 16:51:15 logportalauth[1]: x', '2026-11-19 16:51:15'),
         @('Dec 31 23:59:59 x', '2025-12-31 23:59:59'),            # dezembro lido em novembro: ainda nao chegou, e do ano anterior
@@ -48,6 +49,7 @@ Cenario 'Get-LineDate entende os formatos do pfSense e dos pacotes' {
         @('11/17/2026-08:30:00.123  [**] alerta', '2026-11-17 08:30:00'),
         @('20.11.2026 09:15:00 | 10.0.0.1', '2026-11-20 09:15:00'),
         @('DNSBL-python,Nov 18 07:00:00,dominio', '2026-11-18 07:00:00'),
+        @('1700000000.123     45 172.16.10.9 TCP_MISS/200 512 GET http://x.com/2019-01-01T10:00:00 - HIER_DIRECT/1.2.3.4 -', $epoca),   # access.log do Squid
         @('linha sem data', '2026-11-20 12:00:00'))
     foreach ($c in $casos) {
         $d = (Get-LineDate $c[0] $ref).ToString('yyyy-MM-dd HH:mm:ss')
@@ -255,6 +257,76 @@ Cenario 'arquivo reescrito no lugar (pfBlockerNG) nao duplica' {
     Invoke-LogCollection | Out-Null
     if ((Linhas (ArqSsh 'pfblockerng/ip_block')) -ne 4) { throw "pfblockerng: $(Linhas (ArqSsh 'pfblockerng/ip_block')) (esperado 4)" }
     '(+1)'
+}
+
+# Squid (issue #6): pasta fechada, log vazio e giro diario
+function Acesso([int]$seg, [string]$Que) {
+    $e = [DateTimeOffset]::Now.AddSeconds(-$seg).ToUnixTimeSeconds()
+    return "$e.123     45 172.16.10.9 TCP_MISS/200 512 GET http://x.com/$Que`?d=2019-01-01T10:00:00 - HIER_DIRECT/1.2.3.4 text/html"
+}
+function GiraSquid {   # o mesmo que o "squid -k rotate" faz: .1 -> .2, .0 -> .1, atual -> .0, atual novo vazio
+    foreach ($i in 8..0) { $a = Join-Path $root "var/squid/logs/access.log.$i"; if (Test-Path $a) { Move-Item $a (Join-Path $root "var/squid/logs/access.log.$($i + 1)") -Force } }
+    Move-Item $squidLog "$squidLog.0"; [IO.File]::WriteAllText($squidLog, '', $enc)
+}
+$squidLog = Join-Path $root 'var/squid/logs/access.log'
+New-Item -ItemType Directory -Force (Join-Path $root 'var/squid/logs'), (Join-Path $root 'var/squid/cache') | Out-Null
+foreach ($f in @($squidLog, "$squidLog.0", "$squidLog.1")) { [IO.File]::WriteAllText($f, '', $enc) }
+
+Cenario 'script de permissoes: /var/squid ganha so o "atravessar", o resto da pasta nao muda' {
+    # O script de verdade, com /var/ trocado pela pasta do teste e um "pw" que aceita qualquer grupo
+    $bin = Join-Path $sw 'bin'; New-Item -ItemType Directory -Force $bin | Out-Null
+    [IO.File]::WriteAllText((Join-Path $bin 'pw'), "#!/bin/sh`nexit 0`n", $enc); & chmod 755 (Join-Path $bin 'pw')
+    $sh = Join-Path $sw 'permissoes.sh'
+    [IO.File]::WriteAllText($sh, [IO.File]::ReadAllText((Join-Path $repo 'pfsense/pfsense-backup-permissoes.sh')).Replace('/var/', "$root/var/"), $enc)
+    $sq = Join-Path $root 'var/squid'
+    & chmod 770 $sq; & chmod 750 (Join-Path $sq 'cache'); & chmod 700 (Join-Path $sq 'logs'); & chmod 600 $squidLog
+    $donos = & stat -c '%U:%G' $sq
+    foreach ($vez in 1..2) {   # duas vezes: o cron roda a cada 10 min e nao pode ir somando permissao
+        & /bin/sh -c "PATH='$bin':`$PATH sh '$sh' `$(id -gn)"
+        if ($LASTEXITCODE -ne 0) { throw "saiu com $LASTEXITCODE" }
+        $m = @(& stat -c '%a' $sq (Join-Path $sq 'cache') (Join-Path $sq 'logs') $squidLog) -join ' '
+        if ($m -ne '771 750 750 640') { throw "permissoes: $m (esperado 771 750 750 640)" }
+    }
+    if ((& stat -c '%U:%G' $sq) -ne $donos) { throw 'mudou o dono ou o grupo de /var/squid' }
+    '(771, dono e grupo iguais)'
+}
+Cenario '-CheckOnly: log vazio e VAZIO (aviso), sem permissao e FALTA' {
+    $CheckOnly = $true
+    $f = @(Invoke-LogCollection)
+    if ($f -contains 'squid') { throw 'log vazio foi apontado como FALTA' }
+    if ($script:EmptySources -notcontains 'squid') { throw "nao avisou que o log esta vazio: [$($script:EmptySources -join ',')]" }
+    if ($script:EmptySources -contains 'sistema') { throw 'sistema tem conteudo e saiu como vazio' }
+    [IO.File]::WriteAllText("$squidLog.1", "$(Acesso 90 'antigo')`n", $enc)   # so o girado tem conteudo: esta em uso
+    [void](Invoke-LogCollection)
+    $emUso = $script:EmptySources -notcontains 'squid'
+    [IO.File]::WriteAllText("$squidLog.1", '', $enc)
+    if (-not $emUso) { throw 'com conteudo no arquivo girado, nao e vazio' }
+    & chmod 000 $squidLog
+    try { $f = @(Invoke-LogCollection) } finally { & chmod 640 $squidLog }
+    if ($f -notcontains 'squid') { throw 'sem permissao deveria ser FALTA' }
+    '(vazio, em uso e sem permissao)'
+}
+Cenario 'Squid: proxy comeca a ser usado, gira todo dia e nada duplica, some ou vira aviso' {
+    $script:Warnings.Clear()
+    $total = 0
+    Invoke-LogCollection | Out-Null                                             # tudo vazio
+    if ((Linhas (ArqSsh 'squid-acessos')) -ne 0) { throw 'gravou linha de um log vazio' }
+    $passos = @(
+        @('primeiros acessos', { Escreve 'var/squid/logs/access.log' @((Acesso 60 'a1'), (Acesso 59 'a2')) -Acrescenta }, 2),
+        @('girou com linha ainda nao lida', { Escreve 'var/squid/logs/access.log' @((Acesso 50 'a3')) -Acrescenta; GiraSquid }, 1),
+        @('vazio depois do giro', { }, 0),
+        @('voltou a ser usado', { Escreve 'var/squid/logs/access.log' @((Acesso 40 'b1')) -Acrescenta }, 1),
+        @('dois giros sem uso', { GiraSquid; GiraSquid; GiraSquid }, 0),
+        @('usado e girado entre duas coletas', { Escreve 'var/squid/logs/access.log' @((Acesso 30 'c1')) -Acrescenta; GiraSquid; Escreve 'var/squid/logs/access.log' @((Acesso 20 'd1')) -Acrescenta }, 2))
+    foreach ($p in $passos) {
+        & $p[1]; $total += $p[2]
+        Invoke-LogCollection | Out-Null
+        $n = Linhas (ArqSsh 'squid-acessos')
+        if ($n -ne $total) { throw "$($p[0]): $n linha(s) (esperado $total)" }
+    }
+    $av = @($script:Warnings | Where-Object { $_ -match 'squid:' })
+    if ($av.Count) { throw "avisos inesperados: $($av -join ' | ')" }
+    "($total linhas em $($passos.Count) passos)"
 }
 Cenario 'linha da chave para o pfSense: travas e aspas escapadas' {
     $l = Get-AuthorizedKeyLine 'ssh-ed25519 AAAAC3NzaTESTE pfSense-Backup' '172.16.10.7'
