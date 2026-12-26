@@ -218,7 +218,7 @@ $LogsTaskName = "pfSense Logs - $Name"
 $SshKeyFile   = Join-Path $SecDir  "$Name.ssh_ed25519"
 $KnownHosts   = Join-Path $SecDir  "$Name.known_hosts"
 $KeyLineFile  = Join-Path $CfgDir  "$Name-chave-ssh-pfsense.txt"
-$ToolVersion   = '2.1.4'   # versao do pfSense-Backup
+$ToolVersion   = '2.1.5'   # versao do pfSense-Backup
 $SchemaVersion = 3         # versao do formato do config\<Nome>.json (1 = sem o campo; 3 = logs pelo SSH)
 $DefaultLogSources = 'sistema,portal,openvpn,ipsec,dhcp,dns,gateways,firewall,pfblockerng,suricata,squid,squidguard,dhcp-concessoes'
 $DefaultSshSources = 'sistema,autenticacao,portal,openvpn,ipsec,dhcp,dns,gateways,firewall,pfblockerng,suricata,squid,squidguard,dhcp-concessoes'
@@ -232,6 +232,25 @@ function Invoke-NativeQuiet([string]$Exe, [string[]]$ExeArgs, [switch]$MergeStde
     $ErrorActionPreference = 'Continue'
     if ($MergeStderr) { return @(& $Exe @ExeArgs 2>&1 | ForEach-Object { "$_" }) }
     return @(& $Exe @ExeArgs 2>$null)
+}
+function Get-SshHostKey([string]$Keyscan, [string]$Ssh, [string]$H, [int]$P, [string]$U, [string]$KeyFile, [string]$Dir) {
+    # Chave ed25519 do SSH do pfSense, numa linha pronta para o known_hosts ('' se nao respondeu).
+    # O ssh-keyscan do Windows (OpenSSH 9.5) nao fala com o SSH do pfSense 2.9+ ("choose_kex:
+    # unsupported KEX method sntrup761x25519..."), mas o ssh.exe da mesma pasta fala: ai a chave
+    # vem de uma conexao com o ssh, que grava num arquivo temporario. A chave do servidor chega
+    # antes do login, entao nao importa se o pfSense ainda recusa o usuario.
+    $l = @(Invoke-NativeQuiet $Keyscan @('-T', '10', '-p', "$P", '-t', 'ed25519', $H) | Where-Object { $_ -match '^[^#]\S*\s+ssh-ed25519\s' })
+    if ($l.Count -gt 0) { return [string]$l[0] }
+    $tmp = Join-Path $Dir ('kh_' + [guid]::NewGuid().ToString('N'))
+    try {
+        Invoke-NativeQuiet $Ssh @('-n', '-T', '-p', "$P", '-i', $KeyFile, '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes',
+            '-o', 'HostKeyAlgorithms=ssh-ed25519', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'HashKnownHosts=no',
+            '-o', "UserKnownHostsFile=$tmp", '-o', 'GlobalKnownHostsFile=none', '-o', 'ConnectTimeout=10', "$U@$H", 'sair') | Out-Null
+        if (-not (Test-Path $tmp)) { return '' }
+        $l = @(Get-Content $tmp | Where-Object { $_ -match '\sssh-ed25519\s' })
+        if ($l.Count -gt 0) { return [string]$l[0] }
+        return ''
+    } finally { Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
 }
 function Warn([string]$m) { Write-Host "    !!  $m" -ForegroundColor Yellow }
 
@@ -893,12 +912,12 @@ if ($logsOn -and $transport -eq 'ssh') {
     $ErrorActionPreference = 'Continue'; & icacls.exe $SshKeyFile /setowner $SidAdmins /C /Q 2>&1 | Out-Null; $ErrorActionPreference = 'Stop'
 
     Step "Chave SSH do pfSense (fixada como o certificado) - ${FwHost}:$SshPort"
-    $scan = @(Invoke-NativeQuiet $keyscan @('-p', "$SshPort", '-t', 'ed25519', $FwHost) | Where-Object { $_ -match 'ssh-ed25519' })
-    if ($scan.Count -eq 0) { throw "o pfSense nao respondeu ao SSH em ${FwHost}:$SshPort (SSH ligado? porta certa? regra liberando este servidor?)." }
+    $scan = Get-SshHostKey $keyscan $sshExe $FwHost $SshPort $User $SshKeyFile $SecDir
+    if (-not $scan) { throw "o pfSense nao respondeu ao SSH em ${FwHost}:$SshPort (SSH ligado? porta certa? regra liberando este servidor?)." }
     $tmpKh = Join-Path $SecDir ("kh_" + [guid]::NewGuid().ToString('N'))
-    Set-Content -Path $tmpKh -Value $scan[0] -Encoding ASCII
+    Set-Content -Path $tmpKh -Value $scan -Encoding ASCII
     $fpSsh = ((& $keygen -lf $tmpKh) -join ' ')
-    $novo = ($scan[0] -split '\s+')[2]
+    $novo = ($scan -split '\s+')[2]
     if (Test-Path $KnownHosts) {
         $antigo = ((Get-Content $KnownHosts -Raw) -split '\s+')[2]
         if ($antigo -ne $novo -and -not $TrustNewSshKey) {
