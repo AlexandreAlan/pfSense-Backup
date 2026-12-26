@@ -17,7 +17,7 @@ jobs:
   sintaxe:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Parser do Windows PowerShell 5.1
         shell: powershell
@@ -30,7 +30,7 @@ jobs:
   funcional:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Testes contra o pfSense simulado
         run: bash tests/run-funcional.sh
