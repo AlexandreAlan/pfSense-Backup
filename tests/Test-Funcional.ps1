@@ -20,7 +20,7 @@ Set-Location $WorkDir   # o curl grava "-o NUL" como arquivo no Linux: fica na p
 $repo = Split-Path -Parent $PSScriptRoot
 $defs = @()
 foreach ($par in @(@('Backup-pfSense.ps1', @('Write-Log','Write-Event','Stop-Permanent','Get-Csrf','ConvertTo-CurlConfig','Invoke-Curl','Invoke-Logout','Invoke-Backup','Write-Status')),
-                   @('Install-pfSenseBackup.ps1', @('Get-DerElement','Get-WebGuiCert')))) {
+                   @('Install-pfSenseBackup.ps1', @('Get-DerElement','Get-WebGuiCert','Invoke-NativeQuiet','Get-SshHostKey')))) {
     $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $repo $par[0]), [ref]$null, [ref]$null)
     $ast.FindAll({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] }, $true) |
         Where-Object { $par[1] -contains $_.Name } | ForEach-Object { $defs += $_.Extent.Text }
@@ -119,6 +119,23 @@ Cenario 'status.txt / ultimo-ok.txt / mensagem.txt' {
     if ([IO.File]::ReadAllText("$StatusDir/ultimo-ok.txt") -ne $ok1) { throw 'ultimo-ok.txt NAO pode mudar num erro' }
     if ([IO.File]::ReadAllText("$StatusDir/mensagem.txt") -notmatch 'FALHOU: teste$') { throw 'mensagem.txt sem o motivo' }
     '(OK -> ERRO, ultimo-ok preservado no erro)'
+}
+
+Cenario 'chave SSH do pfSense: pelo ssh-keyscan e, se ele nao falar com o pfSense novo, pelo ssh' {
+    $d = Join-Path $WorkDir 'chave-ssh'; New-Item -ItemType Directory -Force $d | Out-Null
+    $u8 = New-Object Text.UTF8Encoding($false)
+    # O que o Windows Server 2019 responde ao pfSense 2.9: so comentario na saida e o erro no stderr
+    [IO.File]::WriteAllText("$d/scan-ok", "#!/bin/sh`necho '# fw:22 SSH-2.0-OpenSSH_9.7'`necho 'fw ssh-ed25519 AAAAPELOSCAN'`n", $u8)
+    [IO.File]::WriteAllText("$d/scan-ruim", "#!/bin/sh`necho '# fw:22 SSH-2.0-OpenSSH_10.3'`necho 'choose_kex: unsupported KEX method' >&2`nexit 1`n", $u8)
+    [IO.File]::WriteAllText("$d/ssh-ok", "#!/bin/sh`nfor a in `"`$@`"; do case `$a in UserKnownHostsFile=*) echo 'fw ssh-ed25519 AAAAPELOSSH' > `"`${a#*=}`";; esac; done`necho 'Permission denied (publickey).' >&2`nexit 255`n", $u8)
+    [IO.File]::WriteAllText("$d/ssh-ruim", "#!/bin/sh`necho 'Connection timed out' >&2`nexit 255`n", $u8)
+    & chmod 755 "$d/scan-ok" "$d/scan-ruim" "$d/ssh-ok" "$d/ssh-ruim"
+    foreach ($c in @(@('scan-ok', 'ssh-ruim', 'fw ssh-ed25519 AAAAPELOSCAN'), @('scan-ruim', 'ssh-ok', 'fw ssh-ed25519 AAAAPELOSSH'), @('scan-ruim', 'ssh-ruim', ''))) {
+        $k = Get-SshHostKey "$d/$($c[0])" "$d/$($c[1])" 'fw' 22 'usuario' "$d/chave" $d
+        if ($k -cne $c[2]) { throw "$($c[0]) + $($c[1]): '$k' (esperado '$($c[2])')" }
+    }
+    if (@(Get-ChildItem $d -Filter 'kh_*').Count) { throw 'sobrou arquivo temporario' }
+    '(3 casos)'
 }
 
 Write-Host ''
